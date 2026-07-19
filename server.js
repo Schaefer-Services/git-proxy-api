@@ -1052,16 +1052,28 @@ app.get('/git/:session_id/commits', async (req, reply) => {
     const commits = [];
     let oid = head;
     while (oid && commits.length < parseInt(limit, 10)) {
-      const c = await IsoGit.readCommit({ fs, dir: sess.dir, oid });
-      commits.push({
-        oid: c.oid,
-        message: c.commit.message,
-        author: c.commit.author,
-        committer: c.commit.committer,
-        parents: c.commit.parent,
-        timestamp: c.commit.committer.timestamp,
-      });
-      oid = c.commit.parent[0];
+      try {
+        const c = await IsoGit.readCommit({ fs, dir: sess.dir, oid });
+        commits.push({
+          oid: c.oid,
+          message: c.commit.message,
+          author: c.commit.author,
+          committer: c.commit.committer,
+          parents: c.commit.parent,
+          timestamp: c.commit.committer.timestamp,
+        });
+        oid = c.commit.parent[0];
+        // For shallow clones, parent[0] may be undefined or refer to a commit
+        // that doesn't exist locally. Stop the loop gracefully.
+        if (!oid) break;
+      } catch (readErr) {
+        // Could not find parent commit (shallow clone boundary).
+        // Add a placeholder indicating the history was truncated.
+        if (commits.length > 0) {
+          commits[commits.length - 1].shallow = true;
+        }
+        break;
+      }
     }
     return reply.send({
       session_id: sess.sessionId,
@@ -1069,6 +1081,7 @@ app.get('/git/:session_id/commits', async (req, reply) => {
       head,
       commits,
       count: commits.length,
+      truncated: commits.length > 0 && commits[commits.length - 1].shallow === true,
     });
   } catch (e) {
     return reply.code(500).send({ error: 'list_commits_failed', message: e.message });
