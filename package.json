@@ -1,0 +1,25 @@
+{
+  "name": "git-proxy-api",
+  "version": "1.0.0",
+  "description": "Multi-tenant Git proxy for LLMs — GitHub/GitLab/Gitea/Bitbucket abstraction with push support. Same auth pattern as ssh-proxy & browser-proxy (Mind-Key via Synapse).",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test.js"
+  },
+  "dependencies": {
+    "fastify": "^5.0.0",
+    "@fastify/formbody": "^8.0.0",
+    "isomorphic-git": "^1.27.1",
+    "redis": "^4.6.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.4"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "author": "Michael Schäfer, Schäfer Services"
+}

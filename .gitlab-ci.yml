@@ -1,0 +1,19 @@
+include:
+- project: schaeferms/ci-templates
+  ref: main
+  file: /templates/master.yml
+- project: schaeferms/ci-templates
+  ref: main
+  file: /templates/deploy-swarm.yml
+
+stages:
+- lint
+- test
+- build
+- publish
+- deploy
+
+variables:
+  DEPLOY_SERVICE_NAME: schaefer_git-proxy
+  DEPLOY_HEALTH_URL: http://localhost:13200/health
+  DEPLOY_WAIT_SECONDS: '60'
