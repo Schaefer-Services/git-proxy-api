@@ -6,7 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test test.js"
+    "test": "node --test"
   },
   "dependencies": {
     "fastify": "^5.0.0",
