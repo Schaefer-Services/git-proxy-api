@@ -310,7 +310,7 @@ async function authMindKey(req, reply) {
   try {
     const res = await fetch(`${SYNAPSE_URL}/memory/stats`, {
       headers: { 'Authorization': `Bearer ${mindKey}` },
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
       reply.code(401).send({ error: 'invalid_mind_key', message: 'Mind-Key rejected by Synapse' });
@@ -1219,7 +1219,7 @@ app.get('/git/:session_id/issues', async (req, reply) => {
       const stateParam = state === 'all' ? 'all' : state;
       const res = await fetch(`https://api.github.com/repos/${sess.parsed.projectPath}/issues?state=${stateParam}&per_page=${limit}`, {
         headers: { ...headers, Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
       const data = await res.json();
@@ -1230,7 +1230,7 @@ app.get('/git/:session_id/issues', async (req, reply) => {
     } else if (sess.parsed.isGitLab) {
       const headers = token ? { 'PRIVATE-TOKEN': token } : {};
       const res = await fetch(`${sess.parsed.host}/api/v4/projects/${encodeURIComponent(sess.parsed.projectPath)}/issues?state=${state}&per_page=${limit}`, {
-        headers, signal: AbortSignal.timeout(15000),
+        headers, signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitLab API error: ${res.status}`);
       const data = await res.json();
@@ -1275,7 +1275,7 @@ app.post('/git/:session_id/issues', async (req, reply) => {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, body, labels: labels || [] }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitHub API error: ${res.status} ${await res.text()}`);
       issue = await res.json();
@@ -1288,7 +1288,7 @@ app.post('/git/:session_id/issues', async (req, reply) => {
         method: 'POST',
         headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, description: body, labels: labels || [] }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitLab API error: ${res.status} ${await res.text()}`);
       issue = await res.json();
@@ -1320,7 +1320,7 @@ app.get('/git/:session_id/mrs', async (req, reply) => {
       const headers = token ? { Authorization: `Bearer ${token}` } : {};
       const res = await fetch(`https://api.github.com/repos/${sess.parsed.projectPath}/pulls?state=${state}&per_page=${limit}`, {
         headers: { ...headers, Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
       const data = await res.json();
@@ -1331,7 +1331,7 @@ app.get('/git/:session_id/mrs', async (req, reply) => {
     } else if (sess.parsed.isGitLab) {
       const headers = token ? { 'PRIVATE-TOKEN': token } : {};
       const res = await fetch(`${sess.parsed.host}/api/v4/projects/${encodeURIComponent(sess.parsed.projectPath)}/merge_requests?state=${state}&per_page=${limit}`, {
-        headers, signal: AbortSignal.timeout(15000),
+        headers, signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitLab API error: ${res.status}`);
       const data = await res.json();
@@ -1377,7 +1377,7 @@ app.post('/git/:session_id/mr', async (req, reply) => {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, body: description, head: source_branch, base: target_branch }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitHub API error: ${res.status} ${await res.text()}`);
       const pr = await res.json();
@@ -1390,7 +1390,7 @@ app.post('/git/:session_id/mr', async (req, reply) => {
         method: 'POST',
         headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ title, description, source_branch, target_branch }),
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitLab API error: ${res.status} ${await res.text()}`);
       const mr = await res.json();
@@ -1424,7 +1424,7 @@ app.get('/git/:session_id/pipelines', async (req, reply) => {
       const url = `https://api.github.com/repos/${sess.parsed.projectPath}/actions/runs${statusFilter ? `?status=${statusFilter}` : ''}`;
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitHub API error: ${res.status}`);
       const data = await res.json();
@@ -1436,7 +1436,7 @@ app.get('/git/:session_id/pipelines', async (req, reply) => {
       const url = `${sess.parsed.host}/api/v4/projects/${encodeURIComponent(sess.parsed.projectPath)}/pipelines${statusFilter ? `?status=${statusFilter}` : ''}`;
       const res = await fetch(url, {
         headers: { 'PRIVATE-TOKEN': token },
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`GitLab API error: ${res.status}`);
       const data = await res.json();
