@@ -1384,6 +1384,21 @@ app.get('/health', async () => {
   };
 });
 
+// Aliases for /git/ prefix (so /git/health works through nginx without prefix stripping)
+// This matches how ssh-proxy and browser-proxy handle their prefixed paths
+const healthHandler = async () => {
+  let redisOk = false;
+  if (redisConnected) redisOk = true;
+  return {
+    status: 'ok',
+    active_sessions: sessions.size,
+    redis: redisOk ? 'connected' : 'disconnected',
+    version: '1.0.0',
+    uptime: process.uptime(),
+  };
+};
+app.get('/git/health', healthHandler);
+
 const GIT_ENDPOINTS = {
   name: 'Git Proxy API',
   version: '1.0.0',
@@ -1542,6 +1557,35 @@ curl -X POST -H "Authorization: Bearer MIND_KEY" \\
   https://git-proxy.schaefer.zone/git/SESSION_ID/push</pre>
 <p><a href="/help">Full Documentation</a> | <a href="/endpoints">Endpoints (JSON)</a> | <a href="/endpoints?format=text">Endpoints (Text)</a></p>
 </body></html>`);
+});
+
+// ─── Aliases for /git/ prefix (so /git/endpoints, /git/help, /git/ work via nginx without prefix stripping) ─
+
+app.get('/git/endpoints', async (req, reply) => {
+  if (req.query?.format === 'text') {
+    const lines = ['# Git Proxy API v1.0.0 — Valid Endpoints', '',
+      'Auth: Authorization: Bearer YOUR_MIND_KEY OR ?key=YOUR_MIND_KEY',
+      'Standalone: If GIT_PROXY_API_KEY env var is set, that key also works (no Synapse required).', '',
+      'Multi-tenant: Sessions and tokens are isolated per Mind-Key.', '',
+      `Base URLs: ${GIT_ENDPOINTS.base_urls.join(' or ')}`, ''];
+    for (const ep of GIT_ENDPOINTS.endpoints)
+      lines.push(`  ${ep.method.padEnd(7)} ${ep.path.padEnd(40)} ${ep.description}`);
+    return reply.type('text/plain').send(lines.join('\n'));
+  }
+  return reply.send(GIT_ENDPOINTS);
+});
+
+app.get('/git/help', async (req, reply) => {
+  // Reuse the /help handler logic
+  req.query = req.query || {};
+  if (req.query.format === 'json') return reply.send(GIT_ENDPOINTS);
+  // For HTML/text, redirect to /help
+  return reply.redirect(`/help${req.query.format ? `?format=${req.query.format}` : ''}`);
+});
+
+app.get('/git', async (_req, reply) => {
+  // Redirect /git (no trailing slash) to / (landing page)
+  return reply.redirect('/');
 });
 
 // ─── 404 handler (helpful error) ───────────────────────────────────────────
