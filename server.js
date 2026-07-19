@@ -463,11 +463,16 @@ async function persistSessionMeta(sessionId, sess) {
       sessionId,
       tid: sess.tid,
       url: sess.parsed.url,
+      host: sess.parsed.host,
+      hostname: sess.parsed.hostname,
       projectPath: sess.parsed.projectPath,
       branch: sess.parsed.branch,
+      subPath: sess.parsed.subPath || null,
       provider: sess.parsed.provider,
       created: sess.created,
       lastActivity: sess.lastActivity,
+      dir: sess.dir,  // Shared NFS path so other nodes can access it
+      repoSizeBytes: sess.repoSizeBytes || 0,
     };
     await redisClient.set(`session:${sessionId}:meta`, JSON.stringify(meta));
     // Add to tenant's session set
@@ -536,7 +541,10 @@ async function createSession(tid, parsedUrl, tokenId, tokens, branch, depth) {
   }
 
   const sessionId = 'git_sess_' + randomUUID().substring(0, 12);
-  const dir = join(os.tmpdir(), sessionId);
+  // Use shared volume (/app/data) so all nodes in the Swarm can access
+  // the cloned repo (multi-node cluster scenario).
+  const SESSIONS_DIR = process.env.SESSIONS_DIR || '/app/data/sessions';
+  const dir = join(SESSIONS_DIR, sessionId);
 
   // Create work directory
   await fs.mkdir(dir, { recursive: true });
@@ -606,11 +614,63 @@ async function createSession(tid, parsedUrl, tokenId, tokens, branch, depth) {
 }
 
 async function getSessionForTenant(sessionId, tid) {
+  // 1. Try in-memory first (fast path - same node)
   const sess = sessions.get(sessionId);
-  if (!sess) return null;
-  if (sess.tid !== tid) return null; // tenant isolation
-  sess.lastActivity = Date.now();
-  return sess;
+  if (sess) {
+    if (sess.tid !== tid) return null; // tenant isolation
+    sess.lastActivity = Date.now();
+    return sess;
+  }
+  
+  // 2. Try Redis (multi-node scenario - session was created on another node)
+  if (redisConnected && redisClient) {
+    try {
+      const meta = await redisClient.get(`session:${sessionId}:meta`);
+      if (!meta) return null;
+      const parsed = JSON.parse(meta);
+      if (parsed.tid !== tid) return null; // tenant isolation
+      
+      // Reconstruct session object from Redis meta
+      const isGitHub = parsed.provider === 'github';
+      const isGitLab = parsed.provider === 'gitlab';
+      const isGitea = parsed.provider === 'gitea';
+      const isBitbucket = parsed.provider === 'bitbucket';
+      
+      const newSess = {
+        sessionId: parsed.sessionId,
+        dir: parsed.dir,  // Must be on shared NFS volume!
+        parsed: {
+          url: parsed.url,
+          host: parsed.host,
+          hostname: parsed.hostname,
+          projectPath: parsed.projectPath,
+          branch: parsed.branch,
+          subPath: parsed.subPath || null,
+          provider: parsed.provider,
+          isGitHub, isGitLab, isGitea, isBitbucket,
+        },
+        tid: parsed.tid,
+        created: parsed.created,
+        lastActivity: Date.now(),
+        busy: false,
+        repoSizeBytes: parsed.repoSizeBytes || 0,
+      };
+      
+      sessions.set(sessionId, newSess);
+      if (!memSessionsByTenant.has(newSess.tid)) {
+        memSessionsByTenant.set(newSess.tid, new Set());
+      }
+      memSessionsByTenant.get(newSess.tid).add(sessionId);
+      
+      app.log.info({ sessionId, tid: tid.substring(0, 20) }, 'session loaded from Redis (cross-node)');
+      return newSess;
+    } catch (e) {
+      app.log.warn({ err: e.message, sessionId }, 'failed to load session from Redis');
+      return null;
+    }
+  }
+  
+  return null;
 }
 
 // ─── Routes ────────────────────────────────────────────────────────────────
