@@ -86,6 +86,19 @@ const app = Fastify({
   bodyLimit: 50 * 1024 * 1024, // 50 MB — large file commits
 });
 app.register(formbody);
+// Allow DELETE/GET requests with Content-Type: application/json but empty body
+// (without this, Fastify throws FST_ERR_CTP_EMPTY_JSON_BODY)
+app.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+  if (!body || body.length === 0) {
+    done(null, {});
+    return;
+  }
+  try {
+    done(null, JSON.parse(body));
+  } catch (e) {
+    done(e, undefined);
+  }
+});
 
 // ─── Configuration ─────────────────────────────────────────────────────────
 
