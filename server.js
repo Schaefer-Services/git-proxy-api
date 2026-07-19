@@ -76,6 +76,7 @@ import { promisify } from 'node:util';
 import os from 'node:os';
 
 import * as IsoGit from 'isomorphic-git';
+import http from 'isomorphic-git/http/node/index.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -554,6 +555,7 @@ async function createSession(tid, parsedUrl, tokenId, tokens, branch, depth) {
   try {
     await IsoGit.clone({
       fs,
+      http,
       dir,
       url: cloneUrl,
       ref: branch || undefined,
