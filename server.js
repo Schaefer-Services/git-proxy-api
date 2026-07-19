@@ -423,7 +423,7 @@ function buildAuthUrl(parsedUrl, tokenId, tokens) {
     token.username || 'git'
   );
   urlObj.username = encodeURIComponent(username);
-  urlObj.password = encodeURIComponent(token.token);
+  urlObj.password = encodeURIComponent(decryptToken(token.enc));
   return urlObj.toString();
 }
 
