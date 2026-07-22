@@ -10,8 +10,8 @@ stages:
 - lint
 - test
 - build
-- publish
 - deploy
+- publish
 
 variables:
   DEPLOY_SERVICE_NAME: schaefer_git-proxy

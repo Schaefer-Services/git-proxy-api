@@ -1,5 +1,5 @@
 /**
- * Git Proxy API — server.js (v1.0.0)
+ * Git Proxy API — server.js (v1.1.0)
  *
  * Urheber / Creator: Michael Schäfer, Schäfer Services
  *
@@ -36,8 +36,10 @@
  *   POST /git/tokens               — register Git token (provider, token, name)
  *   GET  /git/tokens               — list registered tokens (masked)
  *   DEL  /git/tokens/:id           — revoke token
+ *   GET  /git/groups               — list groups/organizations (for repo creation)
+ *   POST /git/repos                — create new repository (name, group, visibility)
  *   POST /git/session              — clone repo to session
- *   GET  /git/sessions             — list active sessions
+ *   GET  /git/sessions             — list active session
  *   GET  /git/:session_id/info     — repo info (branches, default_branch, etc.)
  *   GET  /git/:session_id/files    — list files (?path= for subtree)
  *   GET  /git/:session_id/file     — read file (?path=)
@@ -764,6 +766,382 @@ app.delete('/git/tokens/:id', async (req, reply) => {
   return reply.send({ status: 'revoked', token_id: req.params.id });
 });
 
+// ─── Repository management (create repos, list groups) ────────────────────
+
+// Helper: call provider API with the tenant's registered token
+async function callProviderApi(tid, provider, host, apiPath, method = 'GET', body = null) {
+  const tokens = await getTenantTokens(tid);
+  const tokenEntry = tokens.values().next().value;
+  if (!tokenEntry) throw new Error('No registered token found. Register a token via POST /git/tokens first.');
+  const token = decryptToken(tokenEntry.enc);
+  const tokenId = tokens.keys().next().value;
+
+  let baseUrl, headers;
+  if (provider === 'github') {
+    baseUrl = 'https://api.github.com';
+    headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' };
+  } else if (provider === 'gitlab') {
+    baseUrl = host || 'https://gitlab.com';
+    headers = { 'PRIVATE-TOKEN': token };
+  } else if (provider === 'gitea') {
+    baseUrl = host || 'https://gitea.com';
+    headers = { Authorization: `token ${token}` };
+  } else {
+    throw new Error(`Unsupported provider for API calls: ${provider}. Supported: github, gitlab, gitea.`);
+  }
+
+  const url = `${baseUrl}${apiPath}`;
+  const fetchOpts = {
+    method,
+    headers: { ...headers, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    signal: AbortSignal.timeout(30000),
+  };
+  if (body) fetchOpts.body = JSON.stringify(body);
+
+  const res = await fetch(url, fetchOpts);
+  return { res, token, tokenEntry, tokenId };
+}
+
+// GET /git/groups — List groups/organizations the authenticated user belongs to
+app.get('/git/groups', async (req, reply) => {
+  const ok = await authMindKey(req, reply); if (!ok) return;
+  const tid = tenantId(req);
+  const { provider, host } = req.query || {};
+
+  // If no provider specified, use the first registered token's provider
+  const tokens = await getTenantTokens(tid);
+  const firstToken = tokens.values().next().value;
+  const effectiveProvider = provider || (firstToken ? firstToken.provider : null);
+  const effectiveHost = host || null;
+
+  if (!effectiveProvider) {
+    return reply.code(400).send({ error: 'no_provider', message: 'No registered token found. Register a token via POST /git/tokens, or specify ?provider=github|gitlab|gitea' });
+  }
+  if (!['github', 'gitlab', 'gitea'].includes(effectiveProvider)) {
+    return reply.code(400).send({ error: 'invalid_provider', message: `Groups not supported for provider: ${effectiveProvider}. Supported: github, gitlab, gitea.` });
+  }
+
+  try {
+    // Get the tenant's registered token for API calls
+    const tokens = await getTenantTokens(tid);
+    const tokenEntry = tokens.values().next().value;
+    if (!tokenEntry) return reply.code(400).send({ error: 'no_token', message: 'No registered token found. Register one via POST /git/tokens.' });
+    const token = decryptToken(tokenEntry.enc);
+    let groups = [];
+    let personalAccount = null;
+
+    if (effectiveProvider === 'github') {
+      // Get user's organizations
+      const orgsRes = await fetch('https://api.github.com/user/orgs', {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!orgsRes.ok) throw new Error(`GitHub API error: ${orgsRes.status}`);
+      const orgs = await orgsRes.json();
+      groups = orgs.map(o => ({
+        id: o.id,
+        name: o.login,
+        full_name: o.login,
+        description: o.description || '',
+        url: o.url || `https://github.com/${o.login}`,
+        avatar_url: o.avatar_url || null,
+        provider: 'github',
+      }));
+      // Also get personal account info
+      const userRes = await fetch('https://api.github.com/user', {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (userRes.ok) {
+        const user = await userRes.json();
+        personalAccount = {
+          id: user.id,
+          name: user.login,
+          full_name: user.name || user.login,
+          description: user.bio || '',
+          url: `https://github.com/${user.login}`,
+          avatar_url: user.avatar_url || null,
+          provider: 'github',
+          is_personal: true,
+        };
+      }
+    } else if (effectiveProvider === 'gitlab') {
+      const baseUrl = effectiveHost || 'https://gitlab.com';
+      // Get user's groups (subgroups included)
+      const groupsRes = await fetch(`${baseUrl}/api/v4/groups?owned=true&top_level_only=true&per_page=50`, {
+        headers: { 'PRIVATE-TOKEN': token },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!groupsRes.ok) throw new Error(`GitLab API error: ${groupsRes.status}`);
+      const glGroups = await groupsRes.json();
+      groups = glGroups.map(g => ({
+        id: g.id,
+        name: g.path,
+        full_name: g.full_path,
+        description: g.description || '',
+        url: g.web_url,
+        avatar_url: g.avatar_url || null,
+        provider: 'gitlab',
+      }));
+      // Personal namespace
+      const userRes = await fetch(`${baseUrl}/api/v4/user`, {
+        headers: { 'PRIVATE-TOKEN': token },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (userRes.ok) {
+        const user = await userRes.json();
+        personalAccount = {
+          id: user.id,
+          name: user.username,
+          full_name: user.name || user.username,
+          description: user.bio || '',
+          url: `${baseUrl}/${user.username}`,
+          avatar_url: user.avatar_url || null,
+          provider: 'gitlab',
+          is_personal: true,
+        };
+      }
+    } else if (effectiveProvider === 'gitea') {
+      const baseUrl = effectiveHost || 'https://gitea.com';
+      const orgsRes = await fetch(`${baseUrl}/api/v1/user/orgs`, {
+        headers: { Authorization: `token ${token}` },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!orgsRes.ok) throw new Error(`Gitea API error: ${orgsRes.status}`);
+      const orgs = await orgsRes.json();
+      groups = (orgs || []).map(o => ({
+        id: o.id,
+        name: o.username || o.name,
+        full_name: o.full_name || o.username || o.name,
+        description: o.description || '',
+        url: o.website || `${baseUrl}/${o.username || o.name}`,
+        avatar_url: o.avatar_url || null,
+        provider: 'gitea',
+      }));
+      // Personal account
+      const userRes = await fetch(`${baseUrl}/api/v1/user`, {
+        headers: { Authorization: `token ${token}` },
+        signal: AbortSignal.timeout(30000),
+      });
+      if (userRes.ok) {
+        const user = await userRes.json();
+        personalAccount = {
+          id: user.id,
+          name: user.login,
+          full_name: user.full_name || user.login,
+          description: user.description || '',
+          url: `${baseUrl}/${user.login}`,
+          avatar_url: user.avatar_url || null,
+          provider: 'gitea',
+          is_personal: true,
+        };
+      }
+    }
+
+    // Combine: personal account first, then groups
+    const result = [];
+    if (personalAccount) result.push(personalAccount);
+    result.push(...groups);
+
+    return reply.send({
+      groups: result,
+      count: result.length,
+      provider: effectiveProvider,
+      host: effectiveHost || null,
+    });
+  } catch (e) {
+    return reply.code(500).send({ error: 'list_groups_failed', message: e.message });
+  }
+});
+
+// POST /git/repos — Create a new repository
+app.post('/git/repos', async (req, reply) => {
+  const ok = await authMindKey(req, reply); if (!ok) return;
+  const tid = tenantId(req);
+  const body = req.body || {};
+  const { name, provider, group, visibility, description, token_id, initialize } = body;
+
+  if (!name) {
+    return reply.code(400).send({
+      error: 'missing_fields',
+      required: ['name'],
+      optional: ['provider', 'group', 'visibility', 'description', 'token_id', 'initialize'],
+      hint: 'name: repo name. group: org/group namespace. visibility: public|private|internal. initialize: true|false (create with README).',
+    });
+  }
+
+  // Determine provider from token or explicit parameter
+  const tokens = await getTenantTokens(tid);
+  let effectiveTokenId = token_id;
+  let effectiveProvider = provider;
+  let effectiveHost = null;
+
+  if (!effectiveTokenId) {
+    // Use the first registered token
+    const firstId = tokens.keys().next().value;
+    if (!firstId) return reply.code(400).send({ error: 'no_token', message: 'No registered token. Register one via POST /git/tokens first.' });
+    effectiveTokenId = firstId;
+  }
+
+  const tokenEntry = tokens.get(effectiveTokenId);
+  if (!tokenEntry) return reply.code(400).send({ error: 'token_not_found', message: `Token '${effectiveTokenId}' not found` });
+
+  effectiveProvider = effectiveProvider || tokenEntry.provider;
+  if (!['github', 'gitlab', 'gitea'].includes(effectiveProvider)) {
+    return reply.code(400).send({ error: 'unsupported_provider', message: `Repo creation not supported for provider: ${effectiveProvider}. Supported: github, gitlab, gitea.` });
+  }
+
+  const token = decryptToken(tokenEntry.enc);
+  const effectiveVisibility = visibility || 'private';
+  const shouldInitialize = initialize !== false; // default: true
+
+  try {
+    let repo;
+
+    if (effectiveProvider === 'github') {
+      // GitHub: POST /user/repos (personal) or POST /orgs/:org/repos (org)
+      const headers = { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' };
+      const apiPath = group ? `/orgs/${group}/repos` : '/user/repos';
+      const createBody = {
+        name,
+        description: description || '',
+        private: effectiveVisibility === 'private',
+        auto_init: shouldInitialize,
+      };
+      const res = await fetch(`https://api.github.com${apiPath}`, {
+        method: 'POST', headers, body: JSON.stringify(createBody), signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`GitHub API error: ${res.status} — ${errText}`);
+      }
+      repo = await res.json();
+      return reply.code(201).send({
+        status: 'created',
+        name: repo.name,
+        full_name: repo.full_name,
+        url: repo.html_url,
+        clone_url: repo.clone_url,
+        ssh_url: repo.ssh_url,
+        provider: 'github',
+        group: group || null,
+        visibility: repo.private ? 'private' : 'public',
+        description: repo.description || '',
+        default_branch: repo.default_branch || 'main',
+        created_at: repo.created_at,
+      });
+
+    } else if (effectiveProvider === 'gitlab') {
+      const baseUrl = effectiveHost || 'https://gitlab.com';
+      // GitLab: POST /projects (with namespace_id for group)
+      const headers = { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' };
+
+      // If group is specified, we need to find the namespace_id
+      let namespaceId = null;
+      if (group) {
+        // Search for group by path
+        const nsRes = await fetch(`${baseUrl}/api/v4/groups?search=${encodeURIComponent(group)}&owned=true&per_page=20`, {
+          headers: { 'PRIVATE-TOKEN': token }, signal: AbortSignal.timeout(30000),
+        });
+        if (nsRes.ok) {
+          const nsGroups = await nsRes.json();
+          // Find exact match or first match
+          const match = nsGroups.find(g => g.path === group) || nsGroups.find(g => g.full_path === group) || nsGroups[0];
+          if (match) namespaceId = match.id;
+        }
+        if (!namespaceId) {
+          // Try personal namespace
+          const userRes = await fetch(`${baseUrl}/api/v4/user`, {
+            headers: { 'PRIVATE-TOKEN': token }, signal: AbortSignal.timeout(30000),
+          });
+          if (userRes.ok) {
+            const user = await userRes.json();
+            // Check if "group" matches user's personal namespace
+            if (user.username === group) namespaceId = user.namespace_id;
+          }
+        }
+        if (!namespaceId) {
+          return reply.code(400).send({ error: 'group_not_found', message: `Group '${group}' not found on GitLab. Use GET /git/groups to list available groups.` });
+        }
+      }
+
+      const createBody = {
+        name,
+        description: description || '',
+        visibility: effectiveVisibility, // public, private, internal
+        initialize_with_readme: shouldInitialize,
+      };
+      if (namespaceId) createBody.namespace_id = namespaceId;
+
+      const res = await fetch(`${baseUrl}/api/v4/projects`, {
+        method: 'POST', headers, body: JSON.stringify(createBody), signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`GitLab API error: ${res.status} — ${errText}`);
+      }
+      repo = await res.json();
+      return reply.code(201).send({
+        status: 'created',
+        name: repo.name,
+        full_name: repo.path_with_namespace,
+        url: repo.web_url,
+        clone_url: repo.http_url_to_repo,
+        ssh_url: repo.ssh_url_to_repo,
+        provider: 'gitlab',
+        group: group || null,
+        visibility: repo.visibility,
+        description: repo.description || '',
+        default_branch: repo.default_branch || 'main',
+        created_at: repo.created_at,
+      });
+
+    } else if (effectiveProvider === 'gitea') {
+      const baseUrl = effectiveHost || 'https://gitea.com';
+      const headers = { Authorization: `token ${token}`, 'Content-Type': 'application/json' };
+      // Gitea: POST /api/v1/user/repos (personal) or POST /api/v1/org/:org/repos (org)
+      let apiPath;
+      if (group) {
+        apiPath = `/api/v1/org/${group}/repos`;
+      } else {
+        apiPath = '/api/v1/user/repos';
+      }
+      const createBody = {
+        name,
+        description: description || '',
+        private: effectiveVisibility === 'private',
+        auto_init: shouldInitialize,
+      };
+      const res = await fetch(`${baseUrl}${apiPath}`, {
+        method: 'POST', headers, body: JSON.stringify(createBody), signal: AbortSignal.timeout(30000),
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Gitea API error: ${res.status} — ${errText}`);
+      }
+      repo = await res.json();
+      return reply.code(201).send({
+        status: 'created',
+        name: repo.name,
+        full_name: repo.full_name,
+        url: repo.html_url,
+        clone_url: repo.clone_url,
+        ssh_url: repo.ssh_url,
+        provider: 'gitea',
+        group: group || null,
+        visibility: repo.private ? 'private' : 'public',
+        description: repo.description || '',
+        default_branch: repo.default_branch || 'main',
+        created_at: repo.created_at,
+      });
+    }
+
+    return reply.code(400).send({ error: 'unsupported_provider', message: `Provider '${effectiveProvider}' does not support repo creation.` });
+  } catch (e) {
+    return reply.code(500).send({ error: 'create_repo_failed', message: e.message });
+  }
+});
+
 // ─── Session management ────────────────────────────────────────────────────
 
 app.post('/git/session', async (req, reply) => {
@@ -1467,7 +1845,7 @@ app.get('/health', async () => {
     status: 'ok',
     active_sessions: sessions.size,
     redis: redisOk ? 'connected' : 'disconnected',
-    version: '1.0.0',
+    version: '1.1.0',
     uptime: process.uptime(),
   };
 });
@@ -1481,7 +1859,7 @@ const healthHandler = async () => {
     status: 'ok',
     active_sessions: sessions.size,
     redis: redisOk ? 'connected' : 'disconnected',
-    version: '1.0.0',
+    version: '1.1.0',
     uptime: process.uptime(),
   };
 };
@@ -1489,8 +1867,8 @@ app.get('/git/health', healthHandler);
 
 const GIT_ENDPOINTS = {
   name: 'Git Proxy API',
-  version: '1.0.0',
-  description: 'Multi-tenant Git proxy for LLMs — GitHub/GitLab/Gitea/Bitbucket abstraction with push support.',
+  version: '1.1.0',
+  description: 'Multi-tenant Git proxy for LLMs — GitHub/GitLab/Gitea/Bitbucket abstraction with push support. Now supports creating new repositories!',
   warning: 'ONLY the endpoints listed below exist. All other paths return 404.',
   multi_tenant: true,
   auth: 'Bearer MIND_KEY (verified against Synapse /memory/stats) OR ?key=MIND_KEY',
@@ -1504,6 +1882,9 @@ const GIT_ENDPOINTS = {
     { method: 'POST', path: '/git/tokens',                    description: 'Register Git token (JSON: name, provider, token, username?, scope?)' },
     { method: 'GET',  path: '/git/tokens',                    description: 'List registered tokens (masked)' },
     { method: 'DEL',  path: '/git/tokens/:id',                description: 'Revoke token' },
+    // Repository management
+    { method: 'GET',  path: '/git/groups',                    description: 'List groups/organizations (?provider=github|gitlab|gitea, ?host=)' },
+    { method: 'POST', path: '/git/repos',                     description: 'Create repository (JSON: name, group?, visibility?, description?, token_id?, initialize?)' },
     // Session management
     { method: 'POST', path: '/git/session',                   description: 'Clone repo to session (JSON: url, token_id?, branch?, depth?)' },
     { method: 'GET',  path: '/git/sessions',                  description: 'List active sessions for current tenant' },
@@ -1534,7 +1915,7 @@ const GIT_ENDPOINTS = {
 
 app.get('/endpoints', async (req, reply) => {
   if (req.query?.format === 'text') {
-    const lines = ['# Git Proxy API v1.0.0 — Valid Endpoints', '',
+    const lines = ['# Git Proxy API v1.1.0 — Valid Endpoints', '',
       'Auth: Authorization: Bearer YOUR_MIND_KEY OR ?key=YOUR_MIND_KEY',
       'Standalone: If GIT_PROXY_API_KEY env var is set, that key also works (no Synapse required).', '',
       'Multi-tenant: Sessions and tokens are isolated per Mind-Key.', '',
@@ -1549,7 +1930,7 @@ app.get('/endpoints', async (req, reply) => {
 app.get('/help', async (req, reply) => {
   if (req.query?.format === 'json') return reply.send(GIT_ENDPOINTS);
   if (req.query?.format === 'text') {
-    const lines = ['# Git Proxy API v1.0.0', '',
+    const lines = ['# Git Proxy API v1.1.0', '',
       GIT_ENDPOINTS.description, '',
       `Auth: ${GIT_ENDPOINTS.auth}`, '',
       'Endpoints:'];
@@ -1577,7 +1958,7 @@ pre { padding:16px; overflow-x:auto; }
 .note { background:#161b22; padding:16px; border-radius:6px; border-left:4px solid #f0883e; margin:20px 0; }
 </style></head><body>
 <h1>🔧 Git Proxy API</h1>
-<p>Multi-tenant Git proxy for LLMs — GitHub/GitLab/Gitea/Bitbucket abstraction with push support.</p>
+<p>Multi-tenant Git proxy for LLMs — GitHub/GitLab/Gitea/Bitbucket abstraction with push support. Now supports creating new repositories!</p>
 
 <div class="note">
 <strong>Auth:</strong> Bearer MIND_KEY (verified against Synapse /memory/stats)<br>
@@ -1595,6 +1976,16 @@ curl -X POST -H "Authorization: Bearer MIND_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"url":"https://github.com/schaefer-services/synapse","token_id":"tok_abc"}' \\
   https://git-proxy.schaefer.zone/git/session
+
+# Create a new repository
+curl -X POST -H "Authorization: Bearer MIND_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"name":"my-new-repo","group":"schaefer-services","visibility":"private","initialize":true}' \\
+  https://git-proxy.schaefer.zone/git/repos
+
+# List available groups/organizations
+curl -H "Authorization: Bearer MIND_KEY" \\
+  https://git-proxy.schaefer.zone/git/groups
 
 # Edit a file
 curl -X POST -H "Authorization: Bearer MIND_KEY" \\
@@ -1622,7 +2013,7 @@ app.get('/', async (_req, reply) => {
   reply.type('text/html').send(`<!doctype html><html><head><title>Git Proxy</title></head>
 <body style="background:#0a0c10;color:#e6e9ef;font:15px/1.6 monospace;padding:40px">
 <h1>🔧 Git Proxy</h1>
-<p>Git operations for LLMs. Clone, edit, commit, push — GitHub, GitLab, Gitea, Bitbucket.</p>
+<p>Git operations for LLMs. Clone, edit, commit, push, create repos — GitHub, GitLab, Gitea, Bitbucket.</p>
 <h2>Quick Start</h2>
 <pre>curl -X POST -H "Authorization: Bearer MIND_KEY" \\
   -H "Content-Type: application/json" \\
@@ -1633,6 +2024,16 @@ curl -X POST -H "Authorization: Bearer MIND_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{"url":"https://github.com/schaefer-services/synapse","token_id":"tok_abc"}' \\
   https://git-proxy.schaefer.zone/git/session
+
+# Create a new repo
+curl -X POST -H "Authorization: Bearer MIND_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"name":"my-new-repo","group":"schaefer-services","visibility":"private"}' \\
+  https://git-proxy.schaefer.zone/git/repos
+
+# List groups
+curl -H "Authorization: Bearer MIND_KEY" \\
+  https://git-proxy.schaefer.zone/git/groups
 
 curl -X POST -H "Authorization: Bearer MIND_KEY" \\
   -H "Content-Type: application/json" \\
@@ -1651,7 +2052,7 @@ curl -X POST -H "Authorization: Bearer MIND_KEY" \\
 
 app.get('/git/endpoints', async (req, reply) => {
   if (req.query?.format === 'text') {
-    const lines = ['# Git Proxy API v1.0.0 — Valid Endpoints', '',
+    const lines = ['# Git Proxy API v1.1.0 — Valid Endpoints', '',
       'Auth: Authorization: Bearer YOUR_MIND_KEY OR ?key=YOUR_MIND_KEY',
       'Standalone: If GIT_PROXY_API_KEY env var is set, that key also works (no Synapse required).', '',
       'Multi-tenant: Sessions and tokens are isolated per Mind-Key.', '',
