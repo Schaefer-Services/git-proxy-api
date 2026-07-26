@@ -1,5 +1,5 @@
 /**
- * Git Proxy API — server.js (v1.1.0)
+ * Git Proxy API — server.js (v1.2.0)
  *
  * Urheber / Creator: Michael Schäfer, Schäfer Services
  *
@@ -69,7 +69,7 @@
 
 import Fastify from 'fastify';
 import formbody from '@fastify/formbody';
-import { createHash, timingSafeEqual, randomUUID, createCipheriv, createDecipheriv } from 'node:crypto';
+import { createHash, timingSafeEqual, randomUUID, randomBytes, createCipheriv, createDecipheriv } from 'node:crypto';
 import { createClient } from 'redis';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
@@ -489,7 +489,7 @@ async function persistSessionMeta(sessionId, sess) {
       dir: sess.dir,  // Shared NFS path so other nodes can access it
       repoSizeBytes: sess.repoSizeBytes || 0,
     };
-    await redisClient.set(`session:${sessionId}:meta`, JSON.stringify(meta));
+    await redisClient.set(`session:${sessionId}:meta`, JSON.stringify(meta), { EX: Math.ceil(SESSION_TTL_MS / 1000) });
     // Add to tenant's session set
     await redisClient.sAdd(`sessions:${sess.tid}`, sessionId);
   }
@@ -678,6 +678,8 @@ async function getSessionForTenant(sessionId, tid) {
       memSessionsByTenant.get(newSess.tid).add(sessionId);
       
       app.log.info({ sessionId, tid: tid.substring(0, 20) }, 'session loaded from Redis (cross-node)');
+      // Refresh Redis TTL on access so the key doesn't expire while still active
+      await redisClient.expire(`session:${sessionId}:meta`, Math.ceil(SESSION_TTL_MS / 1000));
       return newSess;
     } catch (e) {
       app.log.warn({ err: e.message, sessionId }, 'failed to load session from Redis');
@@ -711,26 +713,41 @@ app.post('/git/tokens', async (req, reply) => {
   }
 
   const tokens = await getTenantTokens(tid);
-  const tokenId = 'tok_' + randomUUID().substring(0, 12);
+
+  // Deduplication: if a token with the same provider+name already exists, update it instead of creating a duplicate
+  let existingTokenId = null;
+  for (const [id, t] of tokens) {
+    if (t.provider === provider && t.name === name) {
+      existingTokenId = id;
+      break;
+    }
+  }
+
   const encrypted = encryptToken(token);
+  const tokenId = existingTokenId || ('tok_' + randomUUID().substring(0, 12));
+  const isUpdate = !!existingTokenId;
+
   tokens.set(tokenId, {
     name,
     provider,
     username: username || null,
     scope: scope || [],
     enc: encrypted,
-    created: Date.now(),
+    created: isUpdate ? (tokens.get(existingTokenId)?.created || Date.now()) : Date.now(),
+    updated: isUpdate ? Date.now() : undefined,
   });
   await saveTenantTokens(tid, tokens);
 
-  app.log.info({ tokenId, provider, name, tid }, 'token registered');
-  return reply.code(201).send({
-    status: 'created',
+  app.log.info({ tokenId, provider, name, tid, action: isUpdate ? 'updated' : 'registered' }, isUpdate ? 'token updated (dedup)' : 'token registered');
+  return reply.code(isUpdate ? 200 : 201).send({
+    status: isUpdate ? 'updated' : 'created',
     token_id: tokenId,
     name,
     provider,
     fingerprint: maskToken(token),
-    created: new Date().toISOString(),
+    created: isUpdate ? new Date(tokens.get(tokenId).created).toISOString() : new Date().toISOString(),
+    updated: isUpdate ? new Date().toISOString() : undefined,
+    dedup: isUpdate,
   });
 });
 
@@ -771,10 +788,23 @@ app.delete('/git/tokens/:id', async (req, reply) => {
 // Helper: call provider API with the tenant's registered token
 async function callProviderApi(tid, provider, host, apiPath, method = 'GET', body = null) {
   const tokens = await getTenantTokens(tid);
-  const tokenEntry = tokens.values().next().value;
+  // Pick a token matching the requested provider (fix: previously always used first token regardless of provider)
+  let tokenEntry = null;
+  let tokenId = null;
+  for (const [id, t] of tokens) {
+    if (t.provider === provider) {
+      tokenEntry = t;
+      tokenId = id;
+      break;
+    }
+  }
+  // Fallback: if no token matches the provider, use the first available token
+  if (!tokenEntry) {
+    tokenEntry = tokens.values().next().value;
+    tokenId = tokens.keys().next().value;
+  }
   if (!tokenEntry) throw new Error('No registered token found. Register a token via POST /git/tokens first.');
   const token = decryptToken(tokenEntry.enc);
-  const tokenId = tokens.keys().next().value;
 
   let baseUrl, headers;
   if (provider === 'github') {
@@ -822,10 +852,14 @@ app.get('/git/groups', async (req, reply) => {
   }
 
   try {
-    // Get the tenant's registered token for API calls
+    // Get the tenant's registered token for API calls — pick token matching the provider
     const tokens = await getTenantTokens(tid);
-    const tokenEntry = tokens.values().next().value;
-    if (!tokenEntry) return reply.code(400).send({ error: 'no_token', message: 'No registered token found. Register one via POST /git/tokens.' });
+    let tokenEntry = null;
+    for (const [, t] of tokens) {
+      if (t.provider === effectiveProvider) { tokenEntry = t; break; }
+    }
+    if (!tokenEntry) tokenEntry = tokens.values().next().value; // fallback to first token
+    if (!tokenEntry) return reply.code(400).send({ error: 'no_token', message: 'No registered token found for provider ' + effectiveProvider + '. Register one via POST /git/tokens.' });
     const token = decryptToken(tokenEntry.enc);
     let groups = [];
     let personalAccount = null;
@@ -977,10 +1011,14 @@ app.post('/git/repos', async (req, reply) => {
   let effectiveHost = null;
 
   if (!effectiveTokenId) {
-    // Use the first registered token
-    const firstId = tokens.keys().next().value;
-    if (!firstId) return reply.code(400).send({ error: 'no_token', message: 'No registered token. Register one via POST /git/tokens first.' });
-    effectiveTokenId = firstId;
+    // Pick a token matching the provider (if specified), otherwise use first token
+    if (effectiveProvider) {
+      for (const [id, t] of tokens) {
+        if (t.provider === effectiveProvider) { effectiveTokenId = id; break; }
+      }
+    }
+    if (!effectiveTokenId) effectiveTokenId = tokens.keys().next().value;
+    if (!effectiveTokenId) return reply.code(400).send({ error: 'no_token', message: 'No registered token. Register one via POST /git/tokens first.' });
   }
 
   const tokenEntry = tokens.get(effectiveTokenId);
@@ -1523,8 +1561,15 @@ app.post('/git/:session_id/push', async (req, reply) => {
   sess.busy = true;
   sess.lastActivity = Date.now();
   try {
-    // Build auth URL
-    const tokenIdToUse = tokenId || tokens.keys().next().value;
+    // Build auth URL — pick token matching the session's provider first
+    let tokenIdToUse = tokenId;
+    if (!tokenIdToUse) {
+      // Try to find a token matching the session's provider
+      for (const [id, t] of tokens) {
+        if (t.provider === sess.parsed.provider) { tokenIdToUse = id; break; }
+      }
+      if (!tokenIdToUse) tokenIdToUse = tokens.keys().next().value;
+    }
     const authUrl = buildAuthUrl(sess.parsed, tokenIdToUse, tokens);
 
     app.log.info({ sessionId: sess.sessionId, branch: pushBranch }, 'pushing to remote');
