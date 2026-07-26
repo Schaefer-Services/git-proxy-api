@@ -1,6 +1,6 @@
 {
   "name": "git-proxy-api",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Multi-tenant Git proxy for LLMs — GitHub/GitLab/Gitea/Bitbucket abstraction with push support. Same auth pattern as ssh-proxy & browser-proxy (Mind-Key via Synapse).",
   "type": "module",
   "main": "server.js",

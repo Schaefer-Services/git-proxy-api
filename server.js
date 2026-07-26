@@ -1,5 +1,5 @@
 /**
- * Git Proxy API — server.js (v1.2.0)
+ * Git Proxy API — server.js (v1.2.1)
  *
  * Urheber / Creator: Michael Schäfer, Schäfer Services
  *
@@ -85,7 +85,7 @@ const execFileAsync = promisify(execFile);
 const app = Fastify({
   logger: { level: process.env.LOG_LEVEL || 'info' },
   trustProxy: true,
-  bodyLimit: 50 * 1024 * 1024, // 50 MB — large file commits
+  bodyLimit: 5 * 1024 * 1024 * 1024, // 5 GB — large repos and file commits
 });
 app.register(formbody);
 // Allow DELETE/GET requests with Content-Type: application/json but empty body
@@ -118,7 +118,7 @@ const MAX_SESSIONS_PER_TENANT = parseInt(process.env.MAX_SESSIONS_PER_TENANT || 
 const MAX_SESSIONS_GLOBAL     = parseInt(process.env.MAX_SESSIONS_GLOBAL     || '50', 10);
 const SESSION_TTL_MS          = parseInt(process.env.SESSION_TTL_MS          || String(24 * 60 * 60 * 1000), 10); // 24h
 const SESSION_GC_INTERVAL_MS = parseInt(process.env.SESSION_GC_INTERVAL_MS || String(5 * 60 * 1000), 10); // 5min
-const MAX_REPO_SIZE_MB       = parseInt(process.env.MAX_REPO_SIZE_MB       || '50', 10);
+const MAX_REPO_SIZE_MB       = parseInt(process.env.MAX_REPO_SIZE_MB       || '5000', 10); // 5 GB — real repos are big, 50MB was too restrictive
 
 // Allowed git hosts (comma-separated, default: allow common public hosts)
 const ALLOWED_GIT_HOSTS = (process.env.ALLOWED_GIT_HOSTS || '').split(',')
@@ -1890,7 +1890,7 @@ app.get('/health', async () => {
     status: 'ok',
     active_sessions: sessions.size,
     redis: redisOk ? 'connected' : 'disconnected',
-    version: '1.1.0',
+    version: '1.2.1',
     uptime: process.uptime(),
   };
 });
@@ -1904,7 +1904,7 @@ const healthHandler = async () => {
     status: 'ok',
     active_sessions: sessions.size,
     redis: redisOk ? 'connected' : 'disconnected',
-    version: '1.1.0',
+    version: '1.2.1',
     uptime: process.uptime(),
   };
 };
@@ -1912,7 +1912,7 @@ app.get('/git/health', healthHandler);
 
 const GIT_ENDPOINTS = {
   name: 'Git Proxy API',
-  version: '1.1.0',
+  version: '1.2.1',
   description: 'Multi-tenant Git proxy for LLMs — GitHub/GitLab/Gitea/Bitbucket abstraction with push support. Now supports creating new repositories!',
   warning: 'ONLY the endpoints listed below exist. All other paths return 404.',
   multi_tenant: true,
