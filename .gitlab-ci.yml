@@ -1,8 +1,8 @@
 include:
-- project: schaeferms/ci-templates
+- project: schaefer-services/ci-templates
   ref: main
   file: /templates/master.yml
-- project: schaeferms/ci-templates
+- project: schaefer-services/ci-templates
   ref: main
   file: /templates/deploy-swarm.yml
 
